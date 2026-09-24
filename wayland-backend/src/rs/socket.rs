@@ -309,6 +309,16 @@ impl BufferedSocket {
         Ok(msg)
     }
 
+    /// Number of received file descriptors not yet claimed by a parsed message.
+    pub(crate) fn queued_fds(&self) -> usize {
+        self.in_fds.len()
+    }
+
+    /// Close every received file descriptor not yet claimed by a parsed message.
+    pub(crate) fn drop_queued_fds(&mut self) {
+        self.in_fds.clear();
+    }
+
     pub fn set_max_buffer_size(&mut self, max_buffer_size: Option<usize>) {
         // TODO: what if it decreases?
         self.max_buffer_size = max_buffer_size.map(round_max_buffer_size);

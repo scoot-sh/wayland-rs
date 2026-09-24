@@ -44,6 +44,16 @@ pub(crate) enum DisplayError {
     Implementation = 3,
 }
 
+/// Received file descriptors a client may leave unclaimed (sent, but not
+/// consumed by any parsed fd argument) before it is disconnected.
+///
+/// Measured at the point where every complete message has been parsed. A
+/// libwayland client sends each fd in the same `sendmsg` as its message's
+/// bytes, or at most one 28-fd `sendmsg` ahead of them, so it is never near
+/// this. A client of the Rust backend can run ahead by every fd it queued
+/// since its last flush, minus the last chunk's.
+pub(crate) const MAX_QUEUED_FDS: usize = 128;
+
 #[derive(Debug)]
 pub(crate) struct Client<D: 'static> {
     pub(crate) socket: BufferedSocket,
@@ -359,6 +369,27 @@ impl<D> Client<D> {
             }) {
                 Ok(msg) => msg,
                 Err(MessageParseError::MissingData) | Err(MessageParseError::MissingFD) => {
+                    // Every complete message has been parsed, so the fds still
+                    // queued are ones no request has claimed. They leave the queue
+                    // only when a message with an fd argument is parsed, so a
+                    // client attaching fds to fd-less requests (or to bytes that
+                    // never complete a message) would otherwise pin them in this
+                    // process for the connection's life. libwayland bounds the
+                    // same queue (its `fds_in` ring) and drops the client on
+                    // overflow; do the same, with a bound well under a default
+                    // 1024-fd table. Checked before the read, not after it, so
+                    // that fds the new bytes will claim are never counted.
+                    if self.socket.queued_fds() > MAX_QUEUED_FDS {
+                        self.socket.drop_queued_fds();
+                        self.post_display_error(
+                            DisplayError::InvalidMethod,
+                            CString::new(format!(
+                                "too many file descriptors queued (more than {MAX_QUEUED_FDS})"
+                            ))
+                            .unwrap(),
+                        );
+                        return Err(rustix::io::Errno::PROTO.into());
+                    }
                     // need to read more data
                     if let Err(e) = self.socket.fill_incoming_buffers() {
                         if e.kind() != std::io::ErrorKind::WouldBlock {
