@@ -44,15 +44,48 @@ pub(crate) enum DisplayError {
     Implementation = 3,
 }
 
-/// Received file descriptors a client may leave unclaimed (sent, but not
-/// consumed by any parsed fd argument) before it is disconnected.
+/// The least a client may leave unclaimed; see [`max_queued_fds`].
+pub(crate) const MIN_QUEUED_FDS: usize = 128;
+
+/// The most a client may leave unclaimed; see [`max_queued_fds`].
+pub(crate) const MAX_QUEUED_FDS: usize = 1024;
+
+/// How many received file descriptors a client may leave unclaimed (sent,
+/// but not consumed by any parsed fd argument) before it is disconnected.
 ///
-/// Measured at the point where every complete message has been parsed. A
-/// libwayland client sends each fd in the same `sendmsg` as its message's
-/// bytes, or at most one 28-fd `sendmsg` ahead of them, so it is never near
-/// this. A client of the Rust backend can run ahead by every fd it queued
-/// since its last flush, minus the last chunk's.
-pub(crate) const MAX_QUEUED_FDS: usize = 128;
+/// Measured at the point where every complete message has been parsed, before
+/// the next read, so the count includes fds a client has sent ahead of the
+/// requests that will claim them. Any client can be that far ahead: a flush
+/// that must send more than 28 fds sends them 28 per `sendmsg` with one byte
+/// of data each, ahead of the rest of the bytes. The Rust client backend does
+/// that whenever one flush carries more than 28 fds, and libwayland's client
+/// does it too once its buffers have grown past what one `sendmsg` carries
+/// (it keeps queueing after a flush hits `EAGAIN`, so a client whose socket
+/// filled can be hundreds of fds ahead). So this is not a bound only a
+/// misbehaving client reaches; it is sized so that well-behaved ones do not.
+///
+/// It is libwayland-server's own bound, 1024 (its `fds_in` ring holds 4096
+/// bytes of fds by default), so a client served by a libwayland compositor is
+/// served here, wherever this process's fd table is large enough for that:
+/// one eighth of the soft `RLIMIT_NOFILE`, clamped to
+/// [`MIN_QUEUED_FDS`]..=[`MAX_QUEUED_FDS`]. On a default 1024-fd table that is
+/// 128, so one connection can never hold more than an eighth of it unclaimed;
+/// from 8192 up it is 1024. Read when each client is created, so a process
+/// that raises its limit at startup gets the raised bound for every client.
+pub(crate) fn max_queued_fds() -> usize {
+    let soft = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    max_queued_fds_for(soft)
+}
+
+/// [`max_queued_fds`] for a given soft limit (`None`: unlimited).
+fn max_queued_fds_for(soft: Option<u64>) -> usize {
+    match soft {
+        None => MAX_QUEUED_FDS,
+        Some(soft) => {
+            usize::try_from(soft / 8).unwrap_or(usize::MAX).clamp(MIN_QUEUED_FDS, MAX_QUEUED_FDS)
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct Client<D: 'static> {
@@ -63,6 +96,8 @@ pub(crate) struct Client<D: 'static> {
     pub(crate) id: InnerClientId,
     pub(crate) killed: bool,
     pub(crate) data: Arc<dyn ClientData>,
+    /// [`max_queued_fds`], read when the client was created.
+    max_queued_fds: usize,
 }
 
 impl<D> Client<D> {
@@ -94,7 +129,16 @@ impl<D> Client<D> {
 
         data.initialized(ClientId { id: id.clone() });
 
-        Self { socket, map, debug, id, killed: false, last_serial: 0, data }
+        Self {
+            socket,
+            map,
+            debug,
+            id,
+            killed: false,
+            last_serial: 0,
+            data,
+            max_queued_fds: max_queued_fds(),
+        }
     }
 
     pub(crate) fn create_object(
@@ -370,21 +414,23 @@ impl<D> Client<D> {
                 Ok(msg) => msg,
                 Err(MessageParseError::MissingData) | Err(MessageParseError::MissingFD) => {
                     // Every complete message has been parsed, so the fds still
-                    // queued are ones no request has claimed. They leave the queue
-                    // only when a message with an fd argument is parsed, so a
+                    // queued are ones no parsed request has claimed. They leave the
+                    // queue only when a message with an fd argument is parsed, so a
                     // client attaching fds to fd-less requests (or to bytes that
                     // never complete a message) would otherwise pin them in this
                     // process for the connection's life. libwayland bounds the
                     // same queue (its `fds_in` ring) and drops the client on
-                    // overflow; do the same, with a bound well under a default
-                    // 1024-fd table. Checked before the read, not after it, so
-                    // that fds the new bytes will claim are never counted.
-                    if self.socket.queued_fds() > MAX_QUEUED_FDS {
+                    // overflow; do the same, at `max_queued_fds`. Checked before
+                    // the read, not after it, so that fds the new bytes will claim
+                    // are never counted against a client that sent them just
+                    // ahead of those bytes.
+                    if self.socket.queued_fds() > self.max_queued_fds {
                         self.socket.drop_queued_fds();
                         self.post_display_error(
                             DisplayError::InvalidMethod,
                             CString::new(format!(
-                                "too many file descriptors queued (more than {MAX_QUEUED_FDS})"
+                                "too many file descriptors queued (more than {})",
+                                self.max_queued_fds
                             ))
                             .unwrap(),
                         );
@@ -807,5 +853,22 @@ impl<D> ClientStore<D> {
         self.clients.iter().flat_map(|opt| {
             opt.as_ref().filter(|c| !c.killed).map(|client| ClientId { id: client.id.clone() })
         })
+    }
+}
+
+#[cfg(test)]
+mod queued_fds_tests {
+    use super::{max_queued_fds_for, MAX_QUEUED_FDS, MIN_QUEUED_FDS};
+
+    #[test]
+    fn an_eighth_of_the_table_clamped_to_libwayland_parity() {
+        assert_eq!(max_queued_fds_for(Some(0)), MIN_QUEUED_FDS);
+        assert_eq!(max_queued_fds_for(Some(1024)), 128);
+        assert_eq!(max_queued_fds_for(Some(4096)), 512);
+        assert_eq!(max_queued_fds_for(Some(8192)), 1024);
+        assert_eq!(max_queued_fds_for(Some(8199)), 1024);
+        assert_eq!(max_queued_fds_for(Some(65536)), MAX_QUEUED_FDS);
+        assert_eq!(max_queued_fds_for(Some(u64::MAX)), MAX_QUEUED_FDS);
+        assert_eq!(max_queued_fds_for(None), MAX_QUEUED_FDS);
     }
 }
