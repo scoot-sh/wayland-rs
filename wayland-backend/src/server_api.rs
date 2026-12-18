@@ -617,6 +617,24 @@ impl<D> Backend<D> {
     pub fn dispatch_all_clients(&mut self, data: &mut D) -> std::io::Result<usize> {
         self.backend.dispatch_all_clients(data)
     }
+
+    /// Dispatches pending messages from the clients that are ready now, in one bounded pass.
+    ///
+    /// Unlike [`Backend::dispatch_all_clients`], which keeps reading a client's socket until it
+    /// is empty and polls again until no client is ready, this polls once and reads each ready
+    /// client's socket at most once, dispatching every complete message read. So a client that
+    /// writes without pause cannot keep this call from returning. Data left unread stays in the
+    /// client's socket, which keeps [`Backend::poll_fd`] readable: call this again whenever it is,
+    /// for example from a level-triggered event source, and every message is dispatched, in order.
+    ///
+    /// This method will not block if there are no pending messages.
+    ///
+    /// **Note:** on the system backend, libwayland already reads each ready client once per
+    /// dispatch, and this is the same as [`Backend::dispatch_all_clients()`].
+    #[inline]
+    pub fn dispatch_all_clients_bounded(&mut self, data: &mut D) -> std::io::Result<usize> {
+        self.backend.dispatch_all_clients_bounded(data)
+    }
 }
 
 // Workaround: Some versions of rustc throw a `struct is never constructed`-warning here,

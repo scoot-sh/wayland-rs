@@ -397,9 +397,15 @@ impl<D> Client<D> {
         })
     }
 
+    /// The next request, reading the socket as often as needed when `read`
+    /// is `None`. When it is `Some`, the socket is read at most once over
+    /// all the calls that share it: once it is `true` (a read has happened),
+    /// a call that would read returns `WouldBlock` instead, leaving the rest
+    /// in the socket.
     #[allow(clippy::type_complexity)]
     pub(crate) fn next_request(
         &mut self,
+        mut read: Option<&mut bool>,
     ) -> std::io::Result<(Message<u32, OwnedFd>, Object<Data<D>>)> {
         if self.killed {
             return Err(rustix::io::Errno::PIPE.into());
@@ -437,6 +443,12 @@ impl<D> Client<D> {
                         return Err(rustix::io::Errno::PROTO.into());
                     }
                     // need to read more data
+                    if let Some(read) = read.as_deref_mut() {
+                        if *read {
+                            return Err(rustix::io::Errno::WOULDBLOCK.into());
+                        }
+                        *read = true;
+                    }
                     if let Err(e) = self.socket.fill_incoming_buffers() {
                         if e.kind() != std::io::ErrorKind::WouldBlock {
                             self.kill(DisconnectReason::ConnectionClosed);

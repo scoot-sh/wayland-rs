@@ -402,6 +402,12 @@ impl<D> InnerBackend<D> {
         self.dispatch_all_clients(data)
     }
 
+    /// libwayland's event loop already reads each ready client once per
+    /// dispatch, so this is [`Self::dispatch_all_clients`].
+    pub fn dispatch_all_clients_bounded(&mut self, data: &mut D) -> std::io::Result<usize> {
+        self.dispatch_all_clients(data)
+    }
+
     pub fn dispatch_all_clients(&mut self, data: &mut D) -> std::io::Result<usize> {
         let state = self.state.clone() as Arc<Mutex<dyn ErasedState + Send>>;
         let display = self.display_ptr;

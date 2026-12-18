@@ -141,10 +141,81 @@ impl<D> InnerBackend<D> {
         Ok(dispatched)
     }
 
+    /// One bounded pass over the clients that are ready: see
+    /// [`crate::server::Backend::dispatch_all_clients_bounded`].
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "redox"))]
+    pub fn dispatch_all_clients_bounded(&self, data: &mut D) -> std::io::Result<usize> {
+        use std::{mem::MaybeUninit, os::unix::io::AsFd};
+
+        let poll_fd = self.poll_fd();
+        let mut dispatched = 0;
+        // On the stack: this runs once per wakeup of a busy compositor.
+        // SAFETY: an array of `MaybeUninit` needs no initialization.
+        let mut events: [MaybeUninit<epoll::Event>; 32] =
+            unsafe { MaybeUninit::uninit().assume_init() };
+        let (ready, _) = epoll::wait(poll_fd.as_fd(), &mut events[..], Some(&Timespec::default()))?;
+        if ready.is_empty() {
+            return Ok(0);
+        }
+        for event in ready.iter() {
+            let id = InnerClientId::from_u64(event.data.u64());
+            let mut read = false;
+            if let Ok(count) = self.dispatch_events_for_reading(data, id, Some(&mut read)) {
+                dispatched += count;
+            }
+        }
+        let cleanup = self.state.lock().unwrap().cleanup();
+        cleanup(&self.handle(), data);
+        Ok(dispatched)
+    }
+
+    /// One bounded pass over the clients that are ready: see
+    /// [`crate::server::Backend::dispatch_all_clients_bounded`].
+    #[cfg(any(
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "macos"
+    ))]
+    pub fn dispatch_all_clients_bounded(&self, data: &mut D) -> std::io::Result<usize> {
+        use std::{mem::MaybeUninit, time::Duration};
+
+        let poll_fd = self.poll_fd();
+        let mut dispatched = 0;
+        // SAFETY: an array of `MaybeUninit` needs no initialization.
+        let mut events: [MaybeUninit<Event>; 32] = unsafe { MaybeUninit::uninit().assume_init() };
+        let (ready, _) = unsafe { kevent(&poll_fd, &[], &mut events[..], Some(Duration::ZERO))? };
+        if ready.is_empty() {
+            return Ok(0);
+        }
+        for event in ready.iter() {
+            let id = InnerClientId::from_u64(event.udata() as u64);
+            let mut read = false;
+            if let Ok(count) = self.dispatch_events_for_reading(data, id, Some(&mut read)) {
+                dispatched += count;
+            }
+        }
+        let cleanup = self.state.lock().unwrap().cleanup();
+        cleanup(&self.handle(), data);
+        Ok(dispatched)
+    }
+
     pub(crate) fn dispatch_events_for(
         &self,
         data: &mut D,
         client_id: InnerClientId,
+    ) -> std::io::Result<usize> {
+        self.dispatch_events_for_reading(data, client_id, None)
+    }
+
+    /// [`Self::dispatch_events_for`], reading the client's socket at most once
+    /// when `read` is `Some` (see `Client::next_request`).
+    fn dispatch_events_for_reading(
+        &self,
+        data: &mut D,
+        client_id: InnerClientId,
+        mut read: Option<&mut bool>,
     ) -> std::io::Result<usize> {
         let mut dispatched = 0;
         let handle = self.handle();
@@ -153,7 +224,7 @@ impl<D> InnerBackend<D> {
             let action = {
                 let state = &mut *state;
                 if let Ok(client) = state.clients.get_client_mut(client_id.clone()) {
-                    let (message, object) = match client.next_request() {
+                    let (message, object) = match client.next_request(read.as_deref_mut()) {
                         Ok(v) => v,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             if dispatched > 0 {
